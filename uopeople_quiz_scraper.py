@@ -1,62 +1,15 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 UoPeople D2L Brightspace - Attempted Quiz Scraper
 --------------------------------------------------
 Logs into your own UoPeople student portal account, opens the "attempted
 quizzes" list for a given course + week, walks through every "Attempt N"
-review page, extracts the 5 MCQ/True-False questions (with the option that
+review page, extracts the MCQ/True-False questions (with the option that
 is marked as the correct answer), de-duplicates repeated questions across
 attempts, and saves everything into a nicely formatted study PDF.
 
-This only ever uses YOUR OWN login credentials and only ever visits pages
-that your own account is already authorized to view (your own quiz
-submission history).
-
-WHY SELENIUM: The D2L login form's "Log In" button is a plain
-<button type="button">, not a submit button - the actual sign-in is
-performed entirely by the site's own JavaScript (D2L.LP.Web.Authentication.
-Xsrf.Init etc.), which attaches an anti-CSRF token that isn't present
-anywhere in the static HTML. A plain requests.post() to the form's action
-URL skips that handshake, so the server quietly hands back a fresh
-anonymous session even though the response page looks "logged in". Driving
-a real browser sidesteps this entirely, since the site's own JS runs
-exactly as it does when you log in by hand.
-
-Setup:
-    pip install selenium beautifulsoup4 reportlab
-    (You need Google Chrome installed. Selenium 4.6+ auto-downloads a
-    matching chromedriver for you the first time it runs.)
-
-Usage:
-    python uopeople_quiz_scraper.py
-
-You will be prompted for:
-    - Username (UoPeople ID)
-    - Password
-    - Which course, chosen from a numbered menu (edit the COURSES list near
-      the top of this file to add/change courses - each entry pairs a
-      course label with its org unit code ("ou") and Week 1 quiz code
-      ("qi"), so you only ever type numbers/credentials at runtime, never
-      the raw codes themselves)
-
-The script always scrapes every week from 1 through 8, even if a week in
-the middle comes back with no attempts (e.g. week 4 empty but week 5 still
-has data) - it only skips the empty ones rather than stopping early. It
-then also scrapes any named quizzes listed in EXTRA_QUIZZES (e.g. "Graded
-Quiz Unit 3") by looking each one up on the course's "Quiz List" page and
-following its submissions link automatically - no qi code needs to be
-hardcoded for these. The output PDF filename reflects only the weeks and
-named quizzes that actually had attempts, e.g.
-"CS-4403_Week_1_2_3_Graded_Quiz_Unit_3_Quiz_Compilation.pdf".
-
-The PDF is always saved in the same folder as this script file, regardless
-of what directory you run the command from.
-
-Tip for finding a new course's codes: open its Week 1 "attempted quizzes"
-list page in your browser and look at the URL, e.g.
-https://learn.uopeople.edu/d2l/lms/quizzing/user/quiz_submissions.d2l?qi=10185&ou=8455
-                                                                          ^^^^^     ^^^^
-                                                                    week1_qi    course_code
+Output filename format example:
+"BUS-1102_Week_1-8_GQ-3_GQ-4_GQ-6_RQ.pdf"
 """
 
 import re
@@ -66,7 +19,7 @@ import time
 import getpass
 import html as html_lib
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Dict
 from urllib.parse import urlparse, parse_qs
 
 from bs4 import BeautifulSoup
@@ -78,7 +31,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, NoSuchElementException
 
-from reportlab.lib.pagesizes import LETTER
+from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -90,27 +43,12 @@ from reportlab.platypus import (
 BASE_URL = "https://learn.uopeople.edu"
 LOGIN_URL = f"{BASE_URL}/d2l/login"
 
-# Add/edit courses here as needed. Each entry maps a menu choice to the
-# course's org unit code ("ou") and its Week 1 quiz code ("qi") - see the
-# module docstring above for how to find these values for a new course.
+# Add/edit courses here as needed.
 COURSES = [
-    {"label": "CS-4402 Comparative Programming Languages", "short_code": "CS-4402", "course_code": "8457", "week1_qi": 10141},
-    {"label": "CS-4403 Software Engineering", "short_code": "CS-4403", "course_code": "8455", "week1_qi": 10185},
+    {"label": "BUS-2204 Personal Finance", "short_code": "BUS-2204", "course_code": "22164", "week1_qi": 13689},
+    {"label": "CS-4407  Data Mining & Machine Learning", "short_code": "CS-4407", "course_code": "22431", "week1_qi": 14246},
 ]
 
-# Named (non-weekly) quizzes to also scrape for every course, in addition to
-# the weekly "Self-Quiz Unit N" quizzes covered by weeks 1-8 above. Add more
-# names here as needed - the script looks each one up by its exact name on
-# the course's "quizzes_list.d2l" page and follows its submission link
-# automatically, so no qi code needs to be hardcoded for these.
-EXTRA_QUIZZES = ["Graded Quiz Unit 3", "Graded Quiz Unit 6", "Review Quiz"]
-
-# The quiz-id (qi) for "Week 1" is DIFFERENT for every course - it is not a
-# global constant. Within a single course, qi increments by 1 per week
-# (week 2 = week1_qi + 1, week 3 = week1_qi + 2, etc.), but the Week 1
-# starting value itself must be supplied by the user (found by opening the
-# Week 1 quiz submissions page in the browser and reading the "qi=" value
-# out of the URL).
 PAGE_LOAD_TIMEOUT = 40
 
 
@@ -144,10 +82,6 @@ class Question:
 
 def make_driver(headless: bool = False) -> webdriver.Chrome:
     options = Options()
-    # "eager" returns control once the DOM is interactive, without waiting
-    # for every last subresource (webfonts, analytics beacons, etc.) to
-    # finish - D2L pages pull in a lot of that and it can otherwise cause
-    # driver.get() to hang until the full page-load timeout.
     options.page_load_strategy = "eager"
     if headless:
         options.add_argument("--headless=new")
@@ -162,13 +96,6 @@ def make_driver(headless: bool = False) -> webdriver.Chrome:
 
 
 def safe_get(driver: webdriver.Chrome, url: str):
-    """driver.get() that tolerates a page-load timeout.
-
-    Chrome sometimes never fires "load complete" because of a slow-to-finish
-    background resource, even though the page is already fully usable. If
-    that happens we just move on and let the caller's own WebDriverWait
-    check for the specific element it actually needs.
-    """
     try:
         driver.get(url)
     except TimeoutException:
@@ -183,49 +110,219 @@ def safe_get(driver: webdriver.Chrome, url: str):
 # --------------------------------------------------------------------------
 
 def login(driver: webdriver.Chrome, username: str, password: str) -> bool:
+    """
+    Sign in to Brightspace with flexible selectors and useful diagnostics.
+
+    The login page can be customized by the institution. If its form cannot
+    be identified, leave the browser open so the user can complete login
+    manually (including any SSO/MFA challenge).
+    """
     safe_get(driver, LOGIN_URL)
-    wait = WebDriverWait(driver, 20)
+    wait = WebDriverWait(driver, 25)
+
+    def visible_elements(css_selector):
+        return [
+            element for element in driver.find_elements(By.CSS_SELECTOR, css_selector)
+            if element.is_displayed() and element.is_enabled()
+        ]
+
+    def page_diagnostics():
+        print(f"  Current URL: {driver.current_url}")
+        print(f"  Page title: {driver.title}")
+        try:
+            visible_inputs = []
+            for element in driver.find_elements(By.CSS_SELECTOR, "input"):
+                if element.is_displayed():
+                    visible_inputs.append({
+                        "type": element.get_attribute("type"),
+                        "name": element.get_attribute("name"),
+                        "id": element.get_attribute("id"),
+                        "placeholder": element.get_attribute("placeholder"),
+                    })
+            print(f"  Visible input fields: {visible_inputs}")
+        except Exception:
+            pass
+
+        try:
+            body_text = driver.find_element(By.TAG_NAME, "body").text
+            lines = [line.strip() for line in body_text.splitlines() if line.strip()]
+            if lines:
+                print("  Page message: " + " | ".join(lines[:8])[:700])
+        except Exception:
+            pass
+
+    # First try common Brightspace and institution-customized field selectors.
+    username_selectors = [
+        (By.ID, "userName"),
+        (By.NAME, "userName"),
+        (By.NAME, "username"),
+        (By.CSS_SELECTOR, "input[autocomplete='username']"),
+        (By.CSS_SELECTOR, "input[type='email']"),
+        (By.CSS_SELECTOR, "input[type='text']"),
+    ]
+    password_selectors = [
+        (By.ID, "password"),
+        (By.NAME, "password"),
+        (By.CSS_SELECTOR, "input[autocomplete='current-password']"),
+        (By.CSS_SELECTOR, "input[type='password']"),
+    ]
+
+    user_field = None
+    pass_field = None
 
     try:
-        user_field = wait.until(EC.presence_of_element_located((By.ID, "userName")))
-        pass_field = driver.find_element(By.ID, "password")
-    except TimeoutException:
-        print("Login form did not load in time.")
-        return False
-
-    user_field.clear()
-    user_field.send_keys(username)
-    pass_field.clear()
-    pass_field.send_keys(password)
-
-    # The "Log In" button is a plain <button type="button">, so we click it
-    # rather than submitting the form directly - this lets the site's own
-    # JS run its normal login/XSRF handshake.
-    try:
-        login_btn = driver.find_element(
-            By.XPATH, "//button[normalize-space(text())='Log In']"
+        wait.until(
+            lambda d: any(
+                e.is_displayed()
+                for selector in password_selectors
+                for e in d.find_elements(*selector)
+            ) or any(
+                e.is_displayed()
+                for selector in username_selectors
+                for e in d.find_elements(*selector)
+            )
         )
-    except NoSuchElementException:
-        login_btn = driver.find_element(By.ID, "d2l_1_5_318")
-
-    login_btn.click()
-
-    # Wait until we've navigated away from the login page.
-    try:
-        wait.until(lambda d: "/d2l/login" not in d.current_url)
     except TimeoutException:
         pass
 
-    time.sleep(1.5)  # let any final client-side redirect settle
+    for selector in username_selectors:
+        matches = visible_elements(
+            selector[1] if selector[0] == By.CSS_SELECTOR
+            else f"#{selector[1]}" if selector[0] == By.ID
+            else f"input[name='{selector[1]}']"
+        )
+        if matches:
+            user_field = matches[0]
+            break
 
-    if "/d2l/login" in driver.current_url:
+    for selector in password_selectors:
+        if selector[0] == By.CSS_SELECTOR:
+            matches = visible_elements(selector[1])
+        elif selector[0] == By.ID:
+            matches = [
+                e for e in driver.find_elements(By.ID, selector[1])
+                if e.is_displayed() and e.is_enabled()
+            ]
+        else:
+            matches = [
+                e for e in driver.find_elements(By.NAME, selector[1])
+                if e.is_displayed() and e.is_enabled()
+            ]
+        if matches:
+            pass_field = matches[0]
+            break
+
+    if user_field is None or pass_field is None:
+        print("  The expected username/password form was not detected.")
+        page_diagnostics()
+        print(
+            "\n  Please complete the login manually in the opened Chrome "
+            "window (including SSO or verification, if requested)."
+        )
+        input("  After reaching your course/home page, press Enter here...")
+        return "/d2l/login" not in driver.current_url.lower()
+
+    try:
+        user_field.clear()
+        user_field.send_keys(username)
+        pass_field.clear()
+        pass_field.send_keys(password)
+
+        # Prefer the submit control belonging to the same form.
+        login_btn = None
+        try:
+            form = pass_field.find_element(By.XPATH, "./ancestor::form[1]")
+            buttons = form.find_elements(
+                By.CSS_SELECTOR,
+                "button[type='submit'], input[type='submit'], button"
+            )
+            for button in buttons:
+                if button.is_displayed() and button.is_enabled():
+                    label = (
+                        (button.text or "") + " " +
+                        (button.get_attribute("value") or "") + " " +
+                        (button.get_attribute("aria-label") or "")
+                    ).strip().lower()
+                    if not label or any(
+                        word in label for word in ("log in", "login", "sign in")
+                    ):
+                        login_btn = button
+                        break
+        except NoSuchElementException:
+            pass
+
+        if login_btn is not None:
+            login_btn.click()
+        else:
+            # Submit the form containing the password field. This avoids
+            # relying on a generated Brightspace element ID.
+            pass_field.submit()
+
+    except Exception as exc:
+        print(f"  Could not submit the login form: {type(exc).__name__}: {exc}")
+        page_diagnostics()
         return False
 
-    return True
+    # Wait for a redirect, an authentication error, or the password form to
+    # disappear (for example, when an MFA/SSO step is presented).
+    def login_transition(d):
+        if "/d2l/login" not in d.current_url.lower():
+            return True
+
+        password_still_visible = any(
+            e.is_displayed()
+            for e in d.find_elements(By.CSS_SELECTOR, "input[type='password']")
+        )
+        body = ""
+        try:
+            body = d.find_element(By.TAG_NAME, "body").text.lower()
+        except Exception:
+            pass
+
+        error_terms = (
+            "incorrect", "invalid", "unable to log in", "login failed",
+            "authentication failed", "does not match"
+        )
+        return (not password_still_visible) or any(
+            term in body for term in error_terms
+        )
+
+    try:
+        wait.until(login_transition)
+    except TimeoutException:
+        pass
+
+    time.sleep(1.5)
+
+    current_url = driver.current_url.lower()
+    password_still_visible = any(
+        e.is_displayed()
+        for e in driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
+    )
+
+    if "/d2l/login" not in current_url:
+        return True
+
+    if password_still_visible:
+        print("  Brightspace is still showing the password form.")
+        print("  The portal may have rejected the credentials or displayed an error.")
+        page_diagnostics()
+        return False
+
+    # A second step may be required (SSO, MFA, or a password/security prompt).
+    print("  An additional authentication step may be required.")
+    page_diagnostics()
+    print(
+        "\n  Complete the verification/sign-in step in Chrome. "
+        "Do not enter your password into this console."
+    )
+    input("  After authentication finishes, press Enter here...")
+    return "/d2l/login" not in driver.current_url.lower()
+
 
 
 # --------------------------------------------------------------------------
-# Quiz list page -> attempt links
+# Quiz list page -> attempt links & dynamic quiz discovery
 # --------------------------------------------------------------------------
 
 def get_attempt_links(driver: webdriver.Chrome, course_code: str, qi: int) -> List[str]:
@@ -237,8 +334,6 @@ def get_attempt_links(driver: webdriver.Chrome, course_code: str, qi: int) -> Li
     try:
         wait.until(EC.presence_of_element_located((By.PARTIAL_LINK_TEXT, "Attempt")))
     except TimeoutException:
-        # Might genuinely have zero attempts, or session dropped - caller
-        # will decide based on whether userName field re-appears.
         pass
 
     if driver.find_elements(By.ID, "userName"):
@@ -256,19 +351,18 @@ def get_attempt_links(driver: webdriver.Chrome, course_code: str, qi: int) -> Li
     return links
 
 
-def find_quiz_submission_qi(driver: webdriver.Chrome, course_code: str,
-                             quiz_name: str) -> Optional[int]:
-    """Looks up a quiz by its exact display name on the course's "Quiz List"
-    page and returns the "qi" code from its submissions link (the same qi
-    that get_attempt_links() expects), or None if the quiz name isn't found
-    on the page, or is found but has no submission link yet (no attempts).
+def find_extra_quizzes(driver: webdriver.Chrome, course_code: str) -> List[Dict]:
+    """
+    Dynamically scans the course's quiz list page for all quizzes containing
+    phrases like 'Graded Quiz' (Unit 3, 4, 6, etc.) or 'Review Quiz'.
+    Extracts their quiz title and submission QI ID.
     """
     url = f"{BASE_URL}/d2l/lms/quizzing/user/quizzes_list.d2l?ou={course_code}"
     safe_get(driver, url)
 
     wait = WebDriverWait(driver, 20)
     try:
-        wait.until(EC.presence_of_element_located((By.PARTIAL_LINK_TEXT, quiz_name)))
+        wait.until(EC.presence_of_element_located((By.PARTIAL_LINK_TEXT, "Quiz")))
     except TimeoutException:
         pass
 
@@ -277,43 +371,75 @@ def find_quiz_submission_qi(driver: webdriver.Chrome, course_code: str,
                             "the quiz list page. Login may have expired.")
 
     soup = BeautifulSoup(driver.page_source, "html.parser")
-    target = quiz_name.strip().lower()
+    found_quizzes = []
+    seen_qis = set()
 
     for tr in soup.find_all("tr"):
         if tr.find("th"):
-            continue  # a section header row ("Current Quizzes", etc.), not a quiz row
+            continue
 
         tds = tr.find_all("td")
         if len(tds) < 2:
             continue
 
         name_link = tds[0].find("a")
-        if not name_link or name_link.get_text(strip=True).lower() != target:
+        if not name_link:
             continue
 
-        # Found the row for this quiz - now look at the "Evaluation Status"
-        # column for a link (e.g. "On Attempt") pointing at the submissions
-        # page, which carries the qi code we need.
+        quiz_name = re.sub(r"\s+", " ", name_link.get_text()).strip()
+
+        # Match any quiz containing phrases like "Graded Quiz" or "Review Quiz"
+        is_graded = bool(re.search(r"graded\s+quiz", quiz_name, re.IGNORECASE))
+        is_review = bool(re.search(r"review\s+quiz", quiz_name, re.IGNORECASE))
+
+        if not (is_graded or is_review):
+            continue
+
+        # Look for submission link in the Evaluation / Status column (tds[1])
         status_link = tds[1].find("a", href=True)
-        if not status_link:
-            return None  # quiz exists but has no attempts/submissions yet
+        qi = None
 
-        qi_values = parse_qs(urlparse(status_link["href"]).query).get("qi")
-        if not qi_values:
-            return None
+        if status_link:
+            qi_vals = parse_qs(urlparse(status_link["href"]).query).get("qi")
+            if qi_vals:
+                qi = int(qi_vals[0])
 
-        return int(qi_values[0])
+        # Fallback to name link if status column does not contain the qi query
+        if qi is None and name_link.has_attr("href"):
+            qi_vals = parse_qs(urlparse(name_link["href"]).query).get("qi")
+            if qi_vals:
+                qi = int(qi_vals[0])
 
-    return None  # quiz name not found on the page at all
+        if qi is None:
+            print(f"  '{quiz_name}' found, but no submission link/attempts available - skipping.")
+            continue
+
+        if qi in seen_qis:
+            continue
+        seen_qis.add(qi)
+
+        found_quizzes.append({
+            "name": quiz_name,
+            "qi": qi
+        })
+
+    # Sort found quizzes: Graded Quizzes ordered by unit number, followed by Review Quiz
+    def sort_quiz_key(item: Dict):
+        name = item["name"]
+        if re.search(r"graded\s+quiz", name, re.IGNORECASE):
+            num = re.search(r"\d+", name)
+            return (0, int(num.group(0)) if num else 0)
+        if re.search(r"review\s+quiz", name, re.IGNORECASE):
+            return (1, 0)
+        return (2, name)
+
+    found_quizzes.sort(key=sort_quiz_key)
+    return found_quizzes
 
 
 def scrape_quiz_attempts(driver: webdriver.Chrome, course_code: str, qi: int,
                           label_prefix: str, all_questions: List[Question],
                           seen_keys: set) -> int:
-    """Scrapes every "Attempt N" page for a single already-known qi, appending
-    newly-seen questions into all_questions/seen_keys. Returns how many
-    attempts were found (0 means none - caller decides what that implies).
-    """
     attempt_links = get_attempt_links(driver, course_code, qi)
     if not attempt_links:
         return 0
@@ -413,45 +539,41 @@ def parse_attempt_page(driver: webdriver.Chrome, url: str, source_label: str) ->
 # --------------------------------------------------------------------------
 
 class Bullet(Flowable):
-    """Draws a small empty or filled circle, used as an answer-option marker.
+    """Draws a small empty or filled circle, used as an answer-option marker."""
 
-    The circle exactly fills its own bounding box (no internal padding), so
-    when it's left-aligned flush against a column boundary, the circle's
-    LEFT edge lands precisely on that boundary - not "close to it".
-    """
-
-    def __init__(self, filled: bool = False, diameter: float = 2.2 * mm):
+    def __init__(
+        self,
+        filled: bool = False,
+        diameter: float = 2.2 * mm,
+        y_offset: float = -1.2 * mm,
+    ):
         super().__init__()
         self.filled = filled
         self.diameter = diameter
         self.width = diameter
         self.height = diameter
+        self.y_offset = y_offset
 
     def draw(self):
         c = self.canv
         r = self.diameter / 2
         c.setLineWidth(1.1)
         c.setStrokeColor(colors.black)
+
+        y_center = r + self.y_offset
+
         if self.filled:
             c.setFillColor(colors.black)
-            c.circle(r, r, r, stroke=1, fill=1)
+            c.circle(r, y_center, r, stroke=1, fill=1)
         else:
             c.setFillColor(colors.white)
-            c.circle(r, r, r, stroke=1, fill=0)
+            c.circle(r, y_center, r, stroke=1, fill=0)
 
 
-# Width reserved for the question number prefix ("1. ", "33. ", ...). The
-# question text starts at this x position. The answer-option circles are
-# placed in their own column that ALSO starts at this exact x position, so
-# a circle's left edge lands precisely under the first letter of the
-# question - not just "near" it.
 NUM_COL_WIDTH = 9 * mm
-BULLET_COL_WIDTH = 2.2 * mm + 2  # a little breathing room for the stroke
-OPTION_TEXT_GAP = 5              # gap (pt) between circle and option text
-SPACE_BEFORE_QUESTION = 8       # gap (pt) before each question (a real
-                                  # Spacer, since Paragraph.spaceBefore is
-                                  # ignored when the paragraph is inside a
-                                  # Table cell, as the question text is here)
+BULLET_COL_WIDTH = 2.2 * mm + 2
+OPTION_TEXT_GAP = 5
+SPACE_BEFORE_QUESTION = 8
 
 
 def build_pdf(questions: List[Question], output_path: str, title: str):
@@ -478,7 +600,7 @@ def build_pdf(questions: List[Question], output_path: str, title: str):
     )
 
     doc = SimpleDocTemplate(
-        output_path, pagesize=LETTER,
+        output_path, pagesize=A4,
         topMargin=20 * mm, bottomMargin=20 * mm,
         leftMargin=20 * mm, rightMargin=20 * mm,
     )
@@ -511,19 +633,20 @@ def build_pdf(questions: List[Question], output_path: str, title: str):
             style = opt_style_correct if opt.correct else opt_style
             rows.append(["", Bullet(filled=opt.correct), Paragraph(opt.text, style)])
 
-        # 3 columns: an invisible spacer matching the question's indent
-        # (so the bullet column starts at the exact same x as the question
-        # text), the bullet itself, then the option text with its own gap.
-        opt_table = Table(rows, colWidths=[NUM_COL_WIDTH, BULLET_COL_WIDTH, None])
-        opt_table.setStyle(TableStyle([
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("ALIGN", (1, 0), (1, -1), "LEFT"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 0),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-            ("LEFTPADDING", (2, 0), (2, -1), OPTION_TEXT_GAP),
-            ("TOPPADDING", (0, 0), (-1, -1), 0.5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 0.5),
-        ]))
+        opt_table = Table(
+            rows, colWidths=[NUM_COL_WIDTH, BULLET_COL_WIDTH, None]
+        )
+        opt_table.setStyle(
+            TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("ALIGN", (1, 0), (1, -1), "LEFT"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("LEFTPADDING", (2, 0), (2, -1), OPTION_TEXT_GAP),
+                ("TOPPADDING", (0, 0), (-1, -1), 0.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0.5),
+            ])
+        )
         block.append(opt_table)
         story.append(KeepTogether(block))
 
@@ -531,7 +654,55 @@ def build_pdf(questions: List[Question], output_path: str, title: str):
 
 
 # --------------------------------------------------------------------------
-# Main
+# Helpers for Formatting Output Filenames
+# --------------------------------------------------------------------------
+
+def format_weeks_str(weeks: List[int]) -> str:
+    """Formats list of weeks into concatenated hyphenated ranges (e.g. Week_1-8, Week_1-3, Week_5-8)."""
+    if not weeks:
+        return ""
+    weeks = sorted(list(set(weeks)))
+    ranges = []
+    start = weeks[0]
+    end = weeks[0]
+
+    for w in weeks[1:]:
+        if w == end + 1:
+            end = w
+        else:
+            ranges.append(f"{start}-{end}" if start != end else f"{start}")
+            start = w
+            end = w
+    ranges.append(f"{start}-{end}" if start != end else f"{start}")
+
+    return "Week_" + "_".join(ranges)
+
+
+def abbreviate_quiz_name(name: str) -> str:
+    """Converts quiz names into standard short abbreviations (e.g., Graded Quiz Unit 4 -> GQ-4, Review Quiz -> RQ)."""
+    m = re.search(r"Graded\s+Quiz(?:\s+Unit)?\s*(\d+)", name, re.IGNORECASE)
+    if m:
+        return f"GQ-{m.group(1)}"
+    m = re.search(r"Unit\s*(\d+)\s+Graded\s+Quiz", name, re.IGNORECASE)
+    if m:
+        return f"GQ-{m.group(1)}"
+    if re.search(r"Graded\s+Quiz", name, re.IGNORECASE):
+        num_m = re.search(r"\d+", name)
+        return f"GQ-{num_m.group(0)}" if num_m else "GQ"
+    if re.search(r"Review\s+Quiz", name, re.IGNORECASE):
+        return "RQ"
+    m = re.search(r"Self[\s-]Quiz(?:\s+Unit)?\s*(\d+)", name, re.IGNORECASE)
+    if m:
+        return f"SQ-{m.group(1)}"
+    
+    words = name.split()
+    if len(words) > 1:
+        return "".join(w[0].upper() for w in words if w)
+    return name.replace(" ", "_")
+
+
+# --------------------------------------------------------------------------
+# Main Execution
 # --------------------------------------------------------------------------
 
 def choose_course() -> dict:
@@ -577,6 +748,7 @@ def main():
             sys.exit(1)
         print("Login successful.")
 
+        # 1. Weekly Self-Quizzes
         for week in range(1, 9):
             qi = week1_qi + (week - 1)
             print(f"\nWeek {week} {short_code}: fetching list of attempted quizzes...")
@@ -593,19 +765,21 @@ def main():
 
             weeks_scraped.append(week)
 
-        for quiz_name in EXTRA_QUIZZES:
-            print(f"\n{quiz_name} {short_code}: locating quiz on the quiz list page...")
-            try:
-                qi = find_quiz_submission_qi(driver, course_code, quiz_name)
-            except Exception as e:
-                print(f"  Could not read the quiz list page: {e}")
-                continue
+        # 2. Dynamic discovery of all Graded Quizzes and Review Quizzes
+        print(f"\nScanning quiz list page for Graded Quizzes and Review Quizzes ({short_code})...")
+        try:
+            extra_quizzes = find_extra_quizzes(driver, course_code)
+        except Exception as e:
+            print(f"  Could not read the quiz list page: {e}")
+            extra_quizzes = []
 
-            if qi is None:
-                print(f"  '{quiz_name}' not found, or has no attempts yet - skipping.")
-                continue
+        if not extra_quizzes:
+            print("  No graded quizzes or review quizzes with recorded attempts found.")
 
-            print(f"  Fetching list of attempted quizzes...")
+        for quiz_info in extra_quizzes:
+            quiz_name = quiz_info["name"]
+            qi = quiz_info["qi"]
+            print(f"\n{quiz_name} {short_code} (qi={qi}): fetching list of attempted quizzes...")
             try:
                 n = scrape_quiz_attempts(driver, course_code, qi, quiz_name,
                                           all_questions, seen_keys)
@@ -625,25 +799,27 @@ def main():
         print("\nNo questions were collected. Nothing to save.")
         sys.exit(0)
 
-    week_label_title = ""
-    week_label_file = ""
+    # Document header title:
+    # Row 1: Course Label (e.g., "BUS-1102 Basic Accounting")
+    # Row 2: Weeks and Abbreviated Quizzes (e.g., "Week 1, 2, 3, 4, 5 + GQ-4")
+    row1 = course["label"]
+    second_row_parts = []
     if weeks_scraped:
-        if len(weeks_scraped) == 1:
-            week_label_title = f"Week {weeks_scraped[0]}"
-            week_label_file = f"Week_{weeks_scraped[0]}"
-        else:
-            week_nums = "_".join(str(w) for w in weeks_scraped)
-            week_label_title = "Week " + ", ".join(str(w) for w in weeks_scraped)
-            week_label_file = f"Week_{week_nums}"
+        second_row_parts.append(f"Week {', '.join(str(w) for w in sorted(weeks_scraped))}")
+    if extra_quizzes_scraped:
+        second_row_parts.extend([abbreviate_quiz_name(q) for q in extra_quizzes_scraped])
 
-    extra_title = ", ".join(extra_quizzes_scraped)
-    extra_file = "_".join(name.replace(" ", "_") for name in extra_quizzes_scraped)
+    row2 = " + ".join(second_row_parts)
+    title = f"{row1}<br/>{row2}" if row2 else row1
 
-    title_middle = " + ".join(part for part in (week_label_title, extra_title) if part)
-    file_middle = "_".join(part for part in (week_label_file, extra_file) if part)
+    # Construct output filename (e.g., "BUS-1102_Week_1-8_GQ-3_GQ-4_GQ-6_RQ.pdf")
+    file_parts = [short_code]
+    week_part = format_weeks_str(weeks_scraped)
+    if week_part:
+        file_parts.append(week_part)
+    file_parts.extend([abbreviate_quiz_name(q) for q in extra_quizzes_scraped])
 
-    title = f"{course['label']}<br/>{title_middle} Quiz Compilation"
-    filename = f"{short_code}_{file_middle}_Compilation.pdf"
+    filename = "_".join(file_parts) + ".pdf"
     script_dir = os.path.dirname(os.path.abspath(__file__))
     output_path = os.path.join(script_dir, filename)
 
