@@ -41,9 +41,13 @@ You will be prompted for:
 
 The script always scrapes every week from 1 through 8, even if a week in
 the middle comes back with no attempts (e.g. week 4 empty but week 5 still
-has data) - it only skips the empty ones rather than stopping early. The
-output PDF filename reflects only the weeks that actually had attempts,
-e.g. "CS-4402_Week_1_2_3_5_Quiz_Compilation.pdf" if week 4 had none.
+has data) - it only skips the empty ones rather than stopping early. It
+then also scrapes any named quizzes listed in EXTRA_QUIZZES (e.g. "Graded
+Quiz Unit 3") by looking each one up on the course's "Quiz List" page and
+following its submissions link automatically - no qi code needs to be
+hardcoded for these. The output PDF filename reflects only the weeks and
+named quizzes that actually had attempts, e.g.
+"CS-4403_Week_1_2_3_Graded_Quiz_Unit_3_Quiz_Compilation.pdf".
 
 The PDF is always saved in the same folder as this script file, regardless
 of what directory you run the command from.
@@ -62,7 +66,8 @@ import time
 import getpass
 import html as html_lib
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
+from urllib.parse import urlparse, parse_qs
 
 from bs4 import BeautifulSoup
 
@@ -92,6 +97,13 @@ COURSES = [
     {"label": "CS-4402 Comparative Programming Languages", "short_code": "CS-4402", "course_code": "8457", "week1_qi": 10141},
     {"label": "CS-4403 Software Engineering", "short_code": "CS-4403", "course_code": "8455", "week1_qi": 10185},
 ]
+
+# Named (non-weekly) quizzes to also scrape for every course, in addition to
+# the weekly "Self-Quiz Unit N" quizzes covered by weeks 1-8 above. Add more
+# names here as needed - the script looks each one up by its exact name on
+# the course's "quizzes_list.d2l" page and follows its submission link
+# automatically, so no qi code needs to be hardcoded for these.
+EXTRA_QUIZZES = ["Graded Quiz Unit 3", "Graded Quiz Unit 6", "Review Quiz"]
 
 # The quiz-id (qi) for "Week 1" is DIFFERENT for every course - it is not a
 # global constant. Within a single course, qi increments by 1 per week
@@ -242,6 +254,88 @@ def get_attempt_links(driver: webdriver.Chrome, course_code: str, qi: int) -> Li
             links.append(href if href.startswith("http") else BASE_URL + href)
 
     return links
+
+
+def find_quiz_submission_qi(driver: webdriver.Chrome, course_code: str,
+                             quiz_name: str) -> Optional[int]:
+    """Looks up a quiz by its exact display name on the course's "Quiz List"
+    page and returns the "qi" code from its submissions link (the same qi
+    that get_attempt_links() expects), or None if the quiz name isn't found
+    on the page, or is found but has no submission link yet (no attempts).
+    """
+    url = f"{BASE_URL}/d2l/lms/quizzing/user/quizzes_list.d2l?ou={course_code}"
+    safe_get(driver, url)
+
+    wait = WebDriverWait(driver, 20)
+    try:
+        wait.until(EC.presence_of_element_located((By.PARTIAL_LINK_TEXT, quiz_name)))
+    except TimeoutException:
+        pass
+
+    if driver.find_elements(By.ID, "userName"):
+        raise RuntimeError("Session appears to be logged out while fetching "
+                            "the quiz list page. Login may have expired.")
+
+    soup = BeautifulSoup(driver.page_source, "html.parser")
+    target = quiz_name.strip().lower()
+
+    for tr in soup.find_all("tr"):
+        if tr.find("th"):
+            continue  # a section header row ("Current Quizzes", etc.), not a quiz row
+
+        tds = tr.find_all("td")
+        if len(tds) < 2:
+            continue
+
+        name_link = tds[0].find("a")
+        if not name_link or name_link.get_text(strip=True).lower() != target:
+            continue
+
+        # Found the row for this quiz - now look at the "Evaluation Status"
+        # column for a link (e.g. "On Attempt") pointing at the submissions
+        # page, which carries the qi code we need.
+        status_link = tds[1].find("a", href=True)
+        if not status_link:
+            return None  # quiz exists but has no attempts/submissions yet
+
+        qi_values = parse_qs(urlparse(status_link["href"]).query).get("qi")
+        if not qi_values:
+            return None
+
+        return int(qi_values[0])
+
+    return None  # quiz name not found on the page at all
+
+
+def scrape_quiz_attempts(driver: webdriver.Chrome, course_code: str, qi: int,
+                          label_prefix: str, all_questions: List[Question],
+                          seen_keys: set) -> int:
+    """Scrapes every "Attempt N" page for a single already-known qi, appending
+    newly-seen questions into all_questions/seen_keys. Returns how many
+    attempts were found (0 means none - caller decides what that implies).
+    """
+    attempt_links = get_attempt_links(driver, course_code, qi)
+    if not attempt_links:
+        return 0
+
+    print(f"  Found {len(attempt_links)} attempts.")
+    for i, link in enumerate(attempt_links, start=1):
+        label = f"{label_prefix} - Attempt {i}"
+        print(f"    Scraping {label}...")
+        try:
+            qs = parse_attempt_page(driver, link, label)
+        except Exception as e:
+            print(f"      Failed to parse {label}: {e}")
+            continue
+
+        for q in qs:
+            key = q.dedup_key()
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            all_questions.append(q)
+
+    return len(attempt_links)
 
 
 # --------------------------------------------------------------------------
@@ -474,6 +568,7 @@ def main():
     all_questions: List[Question] = []
     seen_keys = set()
     weeks_scraped: List[int] = []
+    extra_quizzes_scraped: List[str] = []
 
     try:
         print("Logging in...")
@@ -486,33 +581,43 @@ def main():
             qi = week1_qi + (week - 1)
             print(f"\nWeek {week} {short_code}: fetching list of attempted quizzes...")
             try:
-                attempt_links = get_attempt_links(driver, course_code, qi)
+                n = scrape_quiz_attempts(driver, course_code, qi, f"Week {week}",
+                                          all_questions, seen_keys)
             except Exception as e:
                 print(f"  Could not read quiz list for week {week}: {e}")
                 continue
 
-            if not attempt_links:
+            if n == 0:
                 print(f"  No attempts found for week {week}.")
                 continue
 
             weeks_scraped.append(week)
-            print(f"  Found {len(attempt_links)} attempts.")
 
-            for i, link in enumerate(attempt_links, start=1):
-                label = f"Week {week} - Attempt {i}"
-                print(f"    Scraping {label}...")
-                try:
-                    qs = parse_attempt_page(driver, link, label)
-                except Exception as e:
-                    print(f"      Failed to parse {label}: {e}")
-                    continue
+        for quiz_name in EXTRA_QUIZZES:
+            print(f"\n{quiz_name} {short_code}: locating quiz on the quiz list page...")
+            try:
+                qi = find_quiz_submission_qi(driver, course_code, quiz_name)
+            except Exception as e:
+                print(f"  Could not read the quiz list page: {e}")
+                continue
 
-                for q in qs:
-                    key = q.dedup_key()
-                    if key in seen_keys:
-                        continue
-                    seen_keys.add(key)
-                    all_questions.append(q)
+            if qi is None:
+                print(f"  '{quiz_name}' not found, or has no attempts yet - skipping.")
+                continue
+
+            print(f"  Fetching list of attempted quizzes...")
+            try:
+                n = scrape_quiz_attempts(driver, course_code, qi, quiz_name,
+                                          all_questions, seen_keys)
+            except Exception as e:
+                print(f"  Could not read quiz list for '{quiz_name}': {e}")
+                continue
+
+            if n == 0:
+                print(f"  No attempts found for '{quiz_name}'.")
+                continue
+
+            extra_quizzes_scraped.append(quiz_name)
     finally:
         driver.quit()
 
@@ -520,16 +625,25 @@ def main():
         print("\nNo questions were collected. Nothing to save.")
         sys.exit(0)
 
-    if len(weeks_scraped) == 1:
-        week_label_title = f"Week {weeks_scraped[0]}"
-        week_label_file = f"Week_{weeks_scraped[0]}"
-    else:
-        week_nums = "_".join(str(w) for w in weeks_scraped)
-        week_label_title = "Week " + ", ".join(str(w) for w in weeks_scraped)
-        week_label_file = f"Week_{week_nums}"
+    week_label_title = ""
+    week_label_file = ""
+    if weeks_scraped:
+        if len(weeks_scraped) == 1:
+            week_label_title = f"Week {weeks_scraped[0]}"
+            week_label_file = f"Week_{weeks_scraped[0]}"
+        else:
+            week_nums = "_".join(str(w) for w in weeks_scraped)
+            week_label_title = "Week " + ", ".join(str(w) for w in weeks_scraped)
+            week_label_file = f"Week_{week_nums}"
 
-    title = f"{course['label']}<br/>{week_label_title} Quiz Compilation"
-    filename = f"{short_code}_{week_label_file}_Quiz_Compilation.pdf"
+    extra_title = ", ".join(extra_quizzes_scraped)
+    extra_file = "_".join(name.replace(" ", "_") for name in extra_quizzes_scraped)
+
+    title_middle = " + ".join(part for part in (week_label_title, extra_title) if part)
+    file_middle = "_".join(part for part in (week_label_file, extra_file) if part)
+
+    title = f"{course['label']}<br/>{title_middle} Quiz Compilation"
+    filename = f"{short_code}_{file_middle}_Compilation.pdf"
     script_dir = os.path.dirname(os.path.abspath(__file__))
     output_path = os.path.join(script_dir, filename)
 
