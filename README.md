@@ -40,7 +40,7 @@ The PDF shows:
 
 - A numbered question
 - One answer option per row
-- A filled circle and bold green text for a detected correct answer
+- A filled black circle and bold green text for a detected correct answer
 - An empty circle for the other options
 
 ```text
@@ -93,11 +93,11 @@ python uopeople_quiz_scraper.py
 
 You will be prompted for:
 
-| Prompt | Description |
-|---|---|
-| Username | UoPeople student ID |
-| Password | Portal password; entered securely through `getpass` |
-| Course | Configured course selected by number |
+| Prompt    | Description                                           |
+|-----------|-------------------------------------------------------|
+| Username  | UoPeople student ID                                   |
+| Password  | Portal password; entered securely through `getpass`   |
+| Course    | Configured course selected by number                  |
 
 Chrome opens in a visible browser window. The script closes it after its
 scraping pass.
@@ -142,7 +142,7 @@ The script abbreviates quiz names as follows:
 | Graded Quiz Unit 3    | `GQ-3`                        |
 | Graded Quiz 6         | `GQ-6`                        |
 | Review Quiz           | `RQ`                          |
-| Self Quiz Unit 2      | `SQ-2`                        |
+| Self Quiz Unit 2      | `SQ-2` (naming helper only; the scraper does not discover self quizzes) |
 
 The PDF title uses the full course label on the first line. The second line
 lists scraped week ranges and discovered quiz abbreviations, for example:
@@ -199,7 +199,7 @@ the current page-navigation assumption in the script.
 5. **De-duplication** - `dedup_key()` normalizes and compares question text plus
    the set of option text, preserving only the first occurrence.
 6. **PDF generation** - ReportLab creates the A4 document with numbered
-   questions, filled/empty answer circles, and green bold correct answers.
+   questions, filled black/empty answer circles, and green bold correct answers.
 
 ## Troubleshooting
 
