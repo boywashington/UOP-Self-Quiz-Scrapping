@@ -1,137 +1,232 @@
-# UoPeople Quiz Scraper
+# UoPeople Attempted Quiz Scraper
 
-A Python script that logs into your **own** [University of the People](https://www.uopeople.edu/) student portal account (D2L Brightspace), pulls every question and answer from your **own past quiz attempts** for a chosen course, de-duplicates repeated questions, and compiles everything into a clean, printable study PDF.
+A Python/Selenium tool for signed-in University of the People Brightspace
+accounts. It collects questions from your own attempted quizzes, removes
+duplicate questions, and writes a formatted A4 study PDF.
 
-> **Scope of access:** this tool only ever uses **your own login credentials** and only ever visits pages your own account is already authorized to view (your own quiz submission history). It does not access, brute-force, or bypass anything you couldn't already reach by clicking through the portal yourself. See [A note on responsible use](#a-note-on-responsible-use) before running it.
+The script currently has two courses configured:
 
-## Features
+| Course label                              | Course code   | Week 1 QI |
+|-------------------------------------------|---------------|-----------|
+| BUS-2204 Personal Finance                 | `22164`       | `13689`   |
+| CS-4407 Data Mining & Machine Learning    | `22431`       | `14246`   |
 
-- 🔐 Logs in through a real, automated browser session (see [Why Selenium?](#why-selenium))
-- 📋 Pick a course from a simple numbered menu instead of typing raw codes
-- 🔎 Scans every week (1–8) automatically, skipping any week with no attempts without stopping early
-- ❓ Extracts multiple-choice and True/False questions, along with all answer options
-- ✅ Automatically detects and flags the correct answer for each question
-- 🔁 De-duplicates questions that repeat across multiple attempts/weeks
-- 📄 Outputs a formatted PDF, saved next to the script, with aligned circle markers for each option
-- 📛 Names the PDF automatically based on the course and which weeks actually had data
+> **Scope of access:** Use this script only with your own account and only
+> for quiz submissions you are authorized to review. It does not bypass
+> Brightspace access controls or fetch content that your account cannot
+> already view.
 
-## Example output
+## What the script does
 
-Each question is numbered, with its options listed below it. A filled circle (●) marks the correct answer; empty circles (○) mark the rest.
+- Opens a visible Chrome browser and signs in to `learn.uopeople.edu`
+- Uses flexible username/password field selectors
+- Allows manual completion of login if the portal cannot be detected
+- Presents the configured courses in a numbered menu
+- Scrapes attempted quizzes for weeks 1 through 8
+- Dynamically finds recorded **Graded Quiz** and **Review Quiz** entries
+- Extracts question text and answer options from attempt-review pages
+- Detects answers marked by Brightspace as `Correct Response` or
+  `Correct Answer`
+- De-duplicates questions that repeat across attempts or quizzes
+- Writes an A4 PDF beside `uopeople_quiz_scraper.py`
 
+## Supported question format
+
+The parser collects questions that have a visible option table containing
+one or more options. For each option, it checks Brightspace's correct-answer
+indicator before adding the question to the PDF.
+
+The PDF shows:
+
+- A numbered question
+- One answer option per row
+- A filled circle and bold green text for a detected correct answer
+- An empty circle for the other options
+
+```text
+1. Which model executes code line-by-line?
+
+   ○  Static
+   ●  Interpreted
+   ○  Compiled
+   ○  Hybrid
 ```
-1.   Which model executes code line-by-line?
-     ○ Static
-     ● Interpreted
-     ○ Compiled
-     ○ Hybrid
-```
 
-The PDF title uses the course name and the weeks that were scraped, e.g.:
-
-```
-CS-4402 Comparative Programming Languages
-Week 1, 2, 3 Quiz Compilation
-```
+The question text and each option are processed as HTML fragments and
+normalized to plain text. Brightspace layouts or question types that do not
+match this parser's expected anchors and option table may be skipped.
 
 ## Requirements
 
-- Python 3.9+
-- [Google Chrome](https://www.google.com/chrome/) installed
-- A UoPeople student account with quiz attempts to review
+- Python 3.9 or newer
+- Google Chrome
+- A UoPeople student account
+- A quiz attempt history available to that account
+- Internet access to `learn.uopeople.edu`
+
+Python packages:
+
+```text
+selenium>=4.6
+beautifulsoup4
+reportlab
+```
+
+Selenium Manager can provide the matching ChromeDriver for supported Selenium
+versions, so a separate ChromeDriver download is normally unnecessary.
 
 ## Installation
 
 ```bash
-git clone https://github.com/<your-username>/uopeople-quiz-scraper.git
-cd uopeople-quiz-scraper
-pip install -r requirements.txt
+git clone https://github.com/boywashington/UOP-Self-Quiz-Scrapping.git
+cd UOP-Self-Quiz-Scrapping
+python -m pip install -r requirements.txt
 ```
-
-Or install the dependencies directly:
-
-```bash
-pip install selenium beautifulsoup4 reportlab
-```
-
-Selenium 4.6+ automatically downloads a matching `chromedriver` the first time it runs, so no manual driver setup is needed as long as Chrome is installed.
 
 ## Usage
+
+Run the script from a terminal:
 
 ```bash
 python uopeople_quiz_scraper.py
 ```
 
-You'll be prompted for:
+You will be prompted for:
 
 | Prompt | Description |
 |---|---|
-| **Username** | Your UoPeople student ID |
-| **Password** | Your portal password (hidden as you type) |
-| **Course** | Chosen from a numbered menu (see [Adding a course](#adding-a-course) below) |
+| Username | UoPeople student ID |
+| Password | Portal password; entered securely through `getpass` |
+| Course | Configured course selected by number |
 
-That's it — no week number to type. A Chrome window opens and drives itself through login and navigation (this is expected); it closes automatically once done.
+Chrome opens in a visible browser window. The script closes it after its
+scraping pass.
 
-The script checks weeks 1 through 8 for the chosen course, skipping any week with no attempted quizzes without stopping early (so a gap in the middle, like an empty week 4 followed by a non-empty week 5, is handled correctly). The resulting PDF is saved **in the same folder as the script** and named after only the weeks that actually had data, for example:
+### Scraping sequence
 
+1. **Login:** The script tries common Brightspace username and password
+   selectors. If the form is not detected, it leaves Chrome open and asks you
+   to finish login manually, including SSO or MFA if applicable.
+2. **Weekly quizzes:** It tries `Week 1` through `Week 8` using:
+   `qi = week1_qi + (week - 1)`.
+   Weeks without attempt links are skipped and do not stop later weeks from
+   being scanned.
+3. **Graded and review quizzes:** It opens the course quiz list and discovers
+   quizzes whose names contain `Graded Quiz` or `Review Quiz`. Their submission
+   QI values are extracted dynamically from the quiz or status links.
+4. **Attempt pages:** For each discovered attempt, the script parses the
+   Brightspace attempt HTML and de-duplicates questions by normalized question
+   text and normalized option text.
+5. **PDF:** If at least one question is found, the script builds the PDF and
+   saves it in the directory containing the Python script.
+
+If no questions are collected, the script prints `No questions were collected`
+and exits without creating a PDF.
+
+## Output names and titles
+
+The filename combines the course short code, scraped week ranges, and
+abbreviated Graded/Review quiz names.
+
+Examples:
+
+```text
+BUS-2204_Week_1-6_GQ-3.pdf
+CS-4407_Week_1-6_GQ-3_GQ-6.pdf
 ```
-CS-4402_Week_1_2_3_Quiz_Compilation.pdf
+
+The script abbreviates quiz names as follows:
+
+| Discovered name       | Filename/title abbreviation   |
+|-----------------------|-------------------------------|
+| Graded Quiz Unit 3    | `GQ-3`                        |
+| Graded Quiz 6         | `GQ-6`                        |
+| Review Quiz           | `RQ`                          |
+| Self Quiz Unit 2      | `SQ-2`                        |
+
+The PDF title uses the full course label on the first line. The second line
+lists scraped week ranges and discovered quiz abbreviations, for example:
+
+```text
+CS-4407  Data Mining & Machine Learning
+Week 1, 2, 3, 4, 5, 6 + GQ-3 + GQ-6
 ```
 
-### Adding a course
+## Adding or changing a course
 
-Courses live in a small list near the top of the script:
+Edit `COURSES` near the top of `uopeople_quiz_scraper.py`:
 
 ```python
 COURSES = [
-    {"label": "CS-4402 Comparative Programming Languages", "short_code": "CS-4402", "course_code": "8457", "week1_qi": 10141},
-    {"label": "CS-4403 Software Engineering", "short_code": "CS-4403", "course_code": "8455", "week1_qi": 10185},
+    {
+        "label": "BUS-2204 Personal Finance",
+        "short_code": "BUS-2204",
+        "course_code": "22164",
+        "week1_qi": 13689,
+    },
 ]
 ```
 
-To add another course, add a new entry with:
+Each entry contains:
 
-- `label` — full name shown in the menu and in the PDF title
-- `short_code` — short form used in the output filename (e.g. `CS-4402`)
-- `course_code` — the `ou` number from the course's URL
-- `week1_qi` — the `qi` number from the course's **Week 1** attempted-quizzes URL
+- `label`: Full course name shown in the menu and PDF title
+- `short_code`: Course code used in the PDF filename
+- `course_code`: The `ou` value for the course
+- `week1_qi`: The `qi` value for the course's Week 1 attempted-quizzes page
 
-To find `course_code` and `week1_qi` for a new course: open that course's Week 1 "attempted quizzes" list page in your browser and read the values out of the address bar:
+To find the values, open a Week 1 attempted-quizzes page in Brightspace and
+inspect its URL:
 
+```text
+.../quiz_submissions.d2l?qi=13689&ou=22164
+                            ^^^^^   ^^^^^
+                         week1_qi  course_code
 ```
-https://learn.uopeople.edu/d2l/lms/quizzing/user/quiz_submissions.d2l?qi=10185&ou=8455
-                                                                          ^^^^^     ^^^^
-                                                                    week1_qi    course_code
-```
 
-Weeks 2–8 are computed automatically from `week1_qi` (it just increments by 1 per week), so you only ever need the Week 1 value.
-
-## Why Selenium?
-
-The D2L login page's "Log In" button is a plain `<button type="button">`, not a real submit button — sign-in is handled entirely by the site's own JavaScript, which attaches an anti-CSRF token that never appears in the static HTML. A plain HTTP POST request skips that handshake entirely, so the server quietly returns a fresh, unauthenticated session even though the response *looks* like a successful login. Driving an actual Chrome browser sidesteps this, since the site's own JS runs exactly as it does when you log in by hand.
+Weeks 2-8 are calculated by incrementing `week1_qi` by one per week, matching
+the current page-navigation assumption in the script.
 
 ## How it works
 
-1. **Login** — drives Chrome through the real login form so the site's JS/XSRF handshake completes normally.
-2. **Quiz list** — for each week 1–8, opens `quiz_submissions.d2l?qi=...&ou=...` and collects every "Attempt N" link, skipping weeks with none.
-3. **Parsing** — opens each attempt page and extracts, per question:
-   - the question text
-   - every answer option
-   - which option is marked correct (matches the "Correct Response" / "Correct Answer" indicators D2L renders)
-4. **De-duplication** — questions with identical text and option sets are only kept once, even if they repeat across multiple attempts or weeks.
-5. **PDF generation** — builds a formatted PDF via [ReportLab](https://www.reportlab.com/), with the answer-marker circles aligned under the first letter of each question, saved next to the script.
+1. **Login** - Selenium drives the actual login form or pauses for manual login
+   and MFA/SSO.
+2. **Weekly attempt lists** - `get_attempt_links()` finds links whose text is
+   `Attempt N` on each weekly submission page.
+3. **Dynamic quiz discovery** - `find_extra_quizzes()` scans the course quiz
+   list for graded and review quizzes and extracts their submission QI values.
+4. **Attempt parsing** - `parse_attempt_html()` finds question anchors,
+   adjacent option tables, option text, and correct-answer indicators.
+5. **De-duplication** - `dedup_key()` normalizes and compares question text plus
+   the set of option text, preserving only the first occurrence.
+6. **PDF generation** - ReportLab creates the A4 document with numbered
+   questions, filled/empty answer circles, and green bold correct answers.
 
 ## Troubleshooting
 
-- **`TimeoutException` on page load** — D2L pages sometimes hang on a slow-to-finish background resource (analytics, webfonts). The script already uses an "eager" page-load strategy and tolerates timeouts, but if you still see this, try increasing `PAGE_LOAD_TIMEOUT` near the top of the script.
-- **Login fails immediately** — double-check your username/password. If UoPeople changes their login page structure, the button lookup (`//button[normalize-space(text())='Log In']`) may need updating.
-- **"No attempts found" for every week** — double-check the course's `course_code` and `week1_qi` in the `COURSES` list; these values are course-specific and easy to mix up between courses.
-- **A question type is skipped** — only single-select MCQ and True/False questions are supported. Matching, fill-in-the-blank, and other question types are intentionally skipped rather than mis-parsed.
+- **Chrome cannot start:** Confirm Chrome is installed and Selenium can launch
+  it. The script reports the Selenium startup error directly.
+- **Login was not detected:** Complete the login manually in Chrome, then press
+  Enter in the terminal. If the login form is detected but credentials fail,
+  verify the UoPeople ID and password.
+- **An additional login step appears:** Complete SSO, MFA, or verification in
+  Chrome and press Enter after the browser leaves the login page.
+- **Session appears to be logged out:** Login may have expired or Brightspace
+  may have redirected to its login page. Restart the script and sign in again.
+- **No attempts found for every week:** Confirm `course_code` and `week1_qi`
+  in `COURSES`. Both values are course-specific.
+- **Expected graded/review quiz is missing:** The discovery parser expects the
+  quiz name to contain `Graded Quiz` or `Review Quiz`, and the matching row
+  needs a submission link containing a `qi` value.
+- **A question is omitted:** The parser currently targets Brightspace question
+  anchors and adjacent `d_t` option tables. Unsupported page layouts or question
+  types may be skipped rather than parsed incorrectly.
+- **Page load timeout:** The script uses eager page loading and a
+  `PAGE_LOAD_TIMEOUT` of 40 seconds. If a slow page still times out, the script
+  stops the remaining page load and continues.
 
-## A note on responsible use
+## Responsible use
 
-This script automates actions you're already permitted to take manually — signing into your own account and reviewing your own quiz history. That said, automated/scripted access may fall outside what your institution's acceptable-use policy technically permits, even when you're only touching your own data. Check your school's policy before running this against a live account, and use it only for your own personal study review.
-
-## License
-
-[MIT](LICENSE) — feel free to fork and adapt for your own courses.
+Automating access may be restricted by your institution's acceptable-use policy
+even when the data belongs to your own account. Check UoPeople's policies and
+use the script only for personal study review of quiz submissions you are
+authorized to access.
